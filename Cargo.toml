@@ -1,6 +1,6 @@
 [package]
 name          = "poop"
-version       = "0.0.3"
+version       = "0.0.4"
 edition       = "2021"
 # webbluetooth requires it, so this crate does too — declared rather than
 # discovered halfway through a build.
