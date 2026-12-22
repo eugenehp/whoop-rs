@@ -14,7 +14,6 @@ authors       = ["Eugene Hauptmann"]
 # The SPDX expression rather than `license-file`: crates.io shows a file
 # reference as a non-standard licence, and licence tooling reads the expression.
 license       = "Apache-2.0"
-homepage      = "https://github.com/eugenehp/whoop-rs"
 repository    = "https://github.com/eugenehp/whoop-rs"
 documentation = "https://docs.rs/poop"
 readme        = "README.md"
