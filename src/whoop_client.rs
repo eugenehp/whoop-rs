@@ -24,7 +24,7 @@
 //! disconnect is not an acknowledgement that one was torn down — so collection
 //! is re-requested explicitly rather than assumed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,13 +33,8 @@ use anyhow::{anyhow, Context, Result};
 use log::{debug, info, warn};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
-use webbluetooth::chooser::{Candidate, FirstMatch};
-use webbluetooth::stream::{select_all, BoxStream, StreamExt};
-use webbluetooth::uuid::BluetoothUuid;
-use webbluetooth::{
-    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
-    RemoteGattServer, RequestDeviceOptions,
-};
+
+use crate::ble::{self, Char, Filter, Link, Notifications, Service, Sighting};
 
 use crate::parse;
 use crate::platform;
@@ -57,10 +52,8 @@ use crate::types::{
 
 // ── Grants and filters ───────────────────────────────────────────────────────
 
-// The adapter session is `Bluetooth::shared()`: one per process, cloned by
-// every caller. It has to be shared, because a `WhoopDevice` is only usable
-// through the session that found it, and the TUI scans with one `WhoopClient`
-// and connects with another.
+// Everything Bluetooth goes through `crate::ble`, which is the one module that
+// names a `webbluetooth` version.
 
 /// Services a connection needs access to.
 ///
@@ -85,81 +78,43 @@ fn granted_services(family: Option<DeviceFamily>) -> Vec<Uuid> {
     services
 }
 
-/// What a device request asks for: a strap advertising a WHOOP custom service,
-/// plus access to everything [`granted_services`] lists.
-fn request_options(config: &WhoopClientConfig) -> Result<RequestDeviceOptions> {
-    let mut options = RequestDeviceOptions::new();
-    for filter in scan_filters(config)? {
-        options = options.filter(filter);
-    }
-    for service in granted_services(config.family) {
-        options = options.optional_service(service)?;
-    }
-    Ok(options)
-}
-
 /// One filter per connectable service, narrowed by a name prefix when the
 /// caller gave one.
 ///
 /// Filtering on the service rather than the name is deliberate: a renamed strap
 /// still advertises its service, and `GET_ADVERTISING_NAME` exists precisely
 /// because the name is not an identity.
-fn scan_filters(config: &WhoopClientConfig) -> Result<Vec<DeviceFilter>> {
+fn scan_filters(config: &WhoopClientConfig) -> Vec<Filter> {
     let families: Vec<DeviceFamily> = match config.family {
         Some(f) => vec![f],
         None => vec![DeviceFamily::Whoop4, DeviceFamily::Whoop5],
     };
     families
         .into_iter()
-        .map(|f| {
-            let mut filter = DeviceFilter::new().service(f.service_uuid())?;
-            if let Some(prefix) = &config.name_prefix {
-                filter = filter.name_prefix(prefix.clone());
-            }
-            Ok(filter)
+        .map(|f| Filter {
+            service: Some(f.service_uuid()),
+            name_prefix: config.name_prefix.clone(),
         })
         .collect()
 }
 
-/// What a scan reports. A scan grants nothing, so there is no service to name
-/// here — only what should be reported.
-fn scan_options(config: &WhoopClientConfig) -> Result<LeScanOptions> {
-    let mut options = LeScanOptions::new();
-    for filter in scan_filters(config)? {
-        options = options.filter(filter);
-    }
-    Ok(options)
-}
-
-/// What adopting a scanned strap grants.
-fn whoop_grant(family: Option<DeviceFamily>) -> Result<Grant> {
-    Ok(Grant::new().services(granted_services(family))?)
-}
-
 /// Pick one characteristic out of a service's discovered set.
-fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Result<RemoteGattCharacteristic> {
-    let want = BluetoothUuid::from(uuid);
+fn find_char(chars: &[Char], uuid: Uuid) -> Result<Char> {
     chars
         .iter()
-        .find(|c| *c.uuid() == want)
+        .find(|c| c.uuid() == uuid)
         .cloned()
         .ok_or_else(|| anyhow!("characteristic {uuid} not found"))
 }
 
-/// Subscribe to a characteristic and tag each notification with its UUID.
+/// Subscribe to a characteristic; its values arrive tagged with its UUID.
 ///
-/// Web Bluetooth subscribes per characteristic and yields bare values, so the
-/// UUID is attached here and [`select_all`] merges the tagged streams back into
-/// the single stream the dispatch loop reads. The tag is not cosmetic: each
-/// notify channel is its own byte stream with its own reassembly state, and
-/// merging them without it would splice frames together.
-async fn subscribe_tagged(
-    chars: &[RemoteGattCharacteristic],
-    uuid: Uuid,
-) -> Result<BoxStream<'static, (Uuid, Vec<u8>)>> {
-    let characteristic = find_char(chars, uuid)?;
-    let notifications = characteristic.start_notifications().await?;
-    Ok(notifications.map(move |value| (uuid, value)).boxed())
+/// [`Notifications::merge`] merges the tagged streams into the single stream
+/// the dispatch loop reads. The tag is not cosmetic: each notify channel is its
+/// own byte stream with its own reassembly state, and merging them without it
+/// would splice frames together.
+async fn subscribe_tagged(chars: &[Char], uuid: Uuid) -> Result<Notifications> {
+    find_char(chars, uuid)?.notifications().await
 }
 
 /// Read a Device Information string, tolerating its absence.
@@ -167,9 +122,9 @@ async fn subscribe_tagged(
 /// Every one of these is optional on both generations — WHOOP 4 exposes no
 /// serial at all — so a missing characteristic is an unresolved field rather
 /// than a connection failure.
-async fn read_dis_string(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Option<String> {
+async fn read_dis_string(chars: &[Char], uuid: Uuid) -> Option<String> {
     let characteristic = find_char(chars, uuid).ok()?;
-    let value = characteristic.read_value().await.ok()?;
+    let value = characteristic.read().await.ok()?;
     let text = String::from_utf8_lossy(&value)
         .trim_matches('\0')
         .trim()
@@ -259,7 +214,7 @@ pub struct WhoopDevice {
     pub id: String,
     /// Which wire profile the advertised service implies.
     pub family: DeviceFamily,
-    pub(crate) device: BluetoothDevice,
+    pub(crate) device: ble::Device,
 }
 
 impl WhoopDevice {
@@ -363,47 +318,31 @@ impl WhoopClient {
     /// connecting to one to write a frame built for a different family is how a
     /// scan turns into an unexplained strap state.
     pub async fn scan_all(&self) -> Result<Vec<WhoopDevice>> {
-        let bluetooth = Bluetooth::shared();
         // Waits for the adapter's first state report, rather than polling for
         // "powered on" by hand.
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "scan_all: scanning for {} s …",
             self.config.scan_timeout_secs
         );
-        let mut scan = bluetooth
-            .request_le_scan(scan_options(&self.config)?)
-            .await?;
-
-        // A strap advertises repeatedly; keyed by id, each one is kept once.
-        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
+        // A strap advertises repeatedly; each one is reported once, its
+        // advertisements merged.
         let window = Duration::from_secs(self.config.scan_timeout_secs);
-        let _ = platform::timeout(window, async {
-            while let Some(candidate) = scan.next().await {
-                if !seen.contains_key(&candidate.id) {
-                    info!("scan_all: found {} id={}", candidate.label(), candidate.id);
-                }
-                seen.insert(candidate.id.clone(), candidate);
-            }
-        })
-        .await;
-        scan.stop(); // stop the radio before connecting to anything
+        let seen = ble::sightings(&scan_filters(&self.config), window).await?;
 
         // A scan grants nothing, so each sighting is adopted with the grant it
         // will need once connected.
         let mut found = Vec::new();
-        for (id, candidate) in seen {
-            let name = candidate.label().to_owned();
-            let Some(family) = advertised_family(&candidate) else {
+        for sighting in seen {
+            let name = sighting.name.clone().unwrap_or_else(|| sighting.id.clone());
+            let id = sighting.id.clone();
+            info!("scan_all: found {name} id={id}");
+            let Some(family) = advertised_family(&sighting) else {
                 warn!("scan_all: {name} ({id}) advertises no connectable WHOOP service");
                 continue;
             };
-            let grant = whoop_grant(Some(family))?;
-            match bluetooth.adopt_candidate(&candidate, grant).await {
+            match ble::adopt(&id, &granted_services(Some(family))).await {
                 Ok(device) => found.push(WhoopDevice {
                     name,
                     id,
@@ -432,28 +371,29 @@ impl WhoopClient {
     /// The deadline is a deadline rather than a fixed window: the chooser
     /// returns as soon as something matching advertises.
     pub async fn connect(&self) -> Result<(mpsc::Receiver<WhoopEvent>, WhoopHandle)> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "scanning for a WHOOP strap (timeout: {} s) …",
             self.config.scan_timeout_secs
         );
-        let chooser = FirstMatch::with_timeout(Duration::from_secs(self.config.scan_timeout_secs));
-        let device = bluetooth
-            .request_device_with(request_options(&self.config)?, &chooser)
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "no WHOOP strap found within {} s: {e}",
-                    self.config.scan_timeout_secs
-                )
-            })?;
+        // A strap advertising a WHOOP custom service, granted everything
+        // [`granted_services`] lists.
+        let timeout = Duration::from_secs(self.config.scan_timeout_secs);
+        let device = ble::request_first(
+            &scan_filters(&self.config),
+            &granted_services(self.config.family),
+            timeout,
+        )
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "no WHOOP strap found within {} s: {e}",
+                self.config.scan_timeout_secs
+            )
+        })?;
 
-        let name = device.name().unwrap_or_else(|| device.id().to_owned());
+        let name = device.name().unwrap_or_else(|| device.id());
         info!("found strap: {name}");
         self.setup_device(device, name, self.config.family).await
     }
@@ -462,17 +402,17 @@ impl WhoopClient {
 
     async fn setup_device(
         &self,
-        device: BluetoothDevice,
+        device: ble::Device,
         name: String,
         family_hint: Option<DeviceFamily>,
     ) -> Result<(mpsc::Receiver<WhoopEvent>, WhoopHandle)> {
-        let gatt = device.gatt();
+        let gatt = device.link();
 
         // `connect()` has no deadline of its own — it waits for the peripheral
         // to come into range for as long as that takes — so one is imposed
         // here. Ten seconds is generous for a BLE connection that usually takes
         // under two.
-        platform::timeout(Duration::from_secs(10), gatt.connect())
+        platform::timeout(Duration::from_secs(10), device.connect())
             .await
             .map_err(|_| anyhow!("BLE connect() timed out after 10 s"))??;
 
@@ -480,7 +420,7 @@ impl WhoopClient {
         // the advertisement is confirmed rather than trusted, because the
         // envelope every subsequent write uses depends on this answer.
         let (family, service) = resolve_family(&gatt, family_hint).await?;
-        let chars = service.get_characteristics(None).await?;
+        let chars = service.characteristics().await?;
         info!("connected to {name} as {}", family.label());
 
         let command = find_char(&chars, family.command_characteristic())?;
@@ -510,8 +450,8 @@ impl WhoopClient {
         // Standard sources, both optional. Heart Rate works unbonded, which
         // makes it the one stream available before any handshake.
         if self.config.standard_hr {
-            if let Ok(hr) = gatt.get_primary_service(HEART_RATE_SERVICE).await {
-                if let Ok(hr_chars) = hr.get_characteristics(None).await {
+            if let Ok(hr) = gatt.primary_service(HEART_RATE_SERVICE).await {
+                if let Ok(hr_chars) = hr.characteristics().await {
                     match subscribe_tagged(&hr_chars, HEART_RATE_MEASUREMENT).await {
                         Ok(stream) => streams.push(stream),
                         Err(e) => debug!("standard heart rate unavailable: {e}"),
@@ -519,8 +459,8 @@ impl WhoopClient {
                 }
             }
         }
-        if let Ok(battery) = gatt.get_primary_service(BATTERY_SERVICE).await {
-            if let Ok(battery_chars) = battery.get_characteristics(None).await {
+        if let Ok(battery) = gatt.primary_service(BATTERY_SERVICE).await {
+            if let Ok(battery_chars) = battery.characteristics().await {
                 match subscribe_tagged(&battery_chars, BATTERY_LEVEL).await {
                     Ok(stream) => streams.push(stream),
                     Err(e) => debug!("standard battery unavailable: {e}"),
@@ -550,8 +490,8 @@ impl WhoopClient {
         // Fires when the link drops — often sooner than the notification
         // streams close.
         let disconnect_tx = tx.clone();
-        let device_id = device.id().to_owned();
-        let mut disconnects = device.watch_disconnect();
+        let device_id = device.id();
+        let mut disconnects = device.disconnects();
         platform::spawn(async move {
             if disconnects.next().await.is_some() {
                 info!("disconnect watcher: {device_id} disconnected");
@@ -571,7 +511,7 @@ impl WhoopClient {
         match family.client_hello() {
             Some(hello) => {
                 command
-                    .write_value_with_response(hello)
+                    .write(hello)
                     .await
                     .context("writing the WHOOP 5 CLIENT_HELLO")?;
                 debug!("{name}: CLIENT_HELLO written");
@@ -580,7 +520,7 @@ impl WhoopClient {
                 let frame =
                     command_frame(family, Command::GetBatteryLevel.opcode(), 0, &payload::ZERO);
                 command
-                    .write_value_with_response(&frame)
+                    .write(&frame)
                     .await
                     .context("writing the WHOOP 4 bond handshake")?;
                 debug!("{name}: bond handshake acknowledged");
@@ -588,7 +528,7 @@ impl WhoopClient {
         }
 
         spawn_dispatch(
-            select_all(streams),
+            Notifications::merge(streams),
             custom_channels,
             family,
             tx,
@@ -625,11 +565,11 @@ impl WhoopClient {
 ///
 /// An unmapped WHOOP service is named in the log and then refused, rather than
 /// being quietly treated as the nearest connectable family.
-fn advertised_family(candidate: &Candidate) -> Option<DeviceFamily> {
+fn advertised_family(sighting: &Sighting) -> Option<DeviceFamily> {
     let mut unmapped = None;
-    for advertised in &candidate.advertisement.service_uuids {
+    for advertised in &sighting.services {
         for family in ServiceFamily::ALL {
-            if *advertised == BluetoothUuid::from(family.service_uuid()) {
+            if *advertised == family.service_uuid() {
                 match family.connectable_family() {
                     Some(f) => return Some(f),
                     None => unmapped = Some(family),
@@ -653,9 +593,9 @@ fn advertised_family(candidate: &Candidate) -> Option<DeviceFamily> {
 /// Without one, WHOOP 4 is tried first and WHOOP 5 second; both failing is an
 /// error, because there is no third thing this crate knows how to frame.
 async fn resolve_family(
-    gatt: &RemoteGattServer,
+    gatt: &Link,
     hint: Option<DeviceFamily>,
-) -> Result<(DeviceFamily, webbluetooth::RemoteGattService)> {
+) -> Result<(DeviceFamily, Service)> {
     let candidates: Vec<DeviceFamily> = match hint {
         Some(f) => vec![f],
         None => vec![DeviceFamily::Whoop4, DeviceFamily::Whoop5],
@@ -664,7 +604,7 @@ async fn resolve_family(
     for family in candidates {
         match platform::timeout(
             Duration::from_secs(15),
-            gatt.get_primary_service(family.service_uuid()),
+            gatt.primary_service(family.service_uuid()),
         )
         .await
         {
@@ -677,11 +617,11 @@ async fn resolve_family(
 }
 
 /// Read the Device Information strings and resolve 5.0 against MG.
-async fn resolve_variant(gatt: &RemoteGattServer) -> Whoop5Variant {
-    let Ok(dis) = gatt.get_primary_service(DEVICE_INFORMATION_SERVICE).await else {
+async fn resolve_variant(gatt: &Link) -> Whoop5Variant {
+    let Ok(dis) = gatt.primary_service(DEVICE_INFORMATION_SERVICE).await else {
         return Whoop5Variant::Unknown;
     };
-    let Ok(chars) = dis.get_characteristics(None).await else {
+    let Ok(chars) = dis.characteristics().await else {
         return Whoop5Variant::Unknown;
     };
     let serial = read_dis_string(&chars, SERIAL_NUMBER_STRING).await;
@@ -700,7 +640,7 @@ async fn resolve_variant(gatt: &RemoteGattServer) -> Whoop5Variant {
 /// dropped. Both decisions exist for the same reason: a frame nothing else can
 /// read is exactly the frame a capture is for.
 fn spawn_dispatch(
-    mut notifications: webbluetooth::stream::SelectAll<BoxStream<'static, (Uuid, Vec<u8>)>>,
+    mut notifications: Notifications,
     custom_channels: Vec<Uuid>,
     family: DeviceFamily,
     tx: mpsc::Sender<WhoopEvent>,
@@ -915,8 +855,8 @@ fn decode_frame_inner(
 
 /// A handle to a live connection: send commands, await replies, disconnect.
 pub struct WhoopHandle {
-    gatt: RemoteGattServer,
-    command: RemoteGattCharacteristic,
+    gatt: Link,
+    command: Char,
     family: DeviceFamily,
     variant: Whoop5Variant,
     pending: Arc<Pending>,
@@ -991,7 +931,7 @@ impl WhoopHandle {
         admits_send(opcode, self.family, self.policy)?;
         let seq = self.next_sequence();
         let frame = command_frame(self.family, opcode, seq, body);
-        self.command.write_value_with_response(&frame).await?;
+        self.command.write(&frame).await?;
         debug!(
             "sent {} ({opcode}) seq={seq} body={} byte(s)",
             crate::protocol::command_name(opcode),
@@ -1018,9 +958,9 @@ impl WhoopHandle {
         let rx = self.pending.register(key);
 
         let frame = command_frame(self.family, opcode, seq, body);
-        if let Err(e) = self.command.write_value_with_response(&frame).await {
+        if let Err(e) = self.command.write(&frame).await {
             self.pending.forget(key);
-            return Err(e.into());
+            return Err(e);
         }
 
         match platform::timeout(self.request_timeout, rx).await {
@@ -1930,11 +1870,11 @@ mod tests {
     #[test]
     fn scan_filters_cover_both_families_by_default() {
         let config = WhoopClientConfig::default();
-        assert_eq!(scan_filters(&config).unwrap().len(), 2);
+        assert_eq!(scan_filters(&config).len(), 2);
         let one = WhoopClientConfig {
             family: Some(DeviceFamily::Whoop4),
             ..WhoopClientConfig::default()
         };
-        assert_eq!(scan_filters(&one).unwrap().len(), 1);
+        assert_eq!(scan_filters(&one).len(), 1);
     }
 }

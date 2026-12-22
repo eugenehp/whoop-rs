@@ -10,11 +10,11 @@
 //! run on. Enabling tokio's `time` for wasm would therefore produce a library
 //! that links and then panics on the first runtime it constructs.
 //!
-//! What a page does have is an event loop, and `webbluetooth-wasm` already
-//! speaks to it. Its `exec::spawn` polls a task whenever something wakes it, and
-//! the shim's `SET_TIMEOUT` operation is `setTimeout` reached over the same
-//! request/settle path as every BLE call. Both are already linked into a wasm
-//! build of this crate, so routing onto them costs no new dependency.
+//! What a page does have is an event loop, and the Bluetooth layer already
+//! speaks to it: [`crate::ble`] provides a task spawner and a timer on it, from
+//! whichever `webbluetooth-wasm` version is selected. Both are already linked
+//! into a wasm build of this crate, so routing onto them costs no new
+//! dependency, and this file names no `webbluetooth` version.
 //!
 //! The two implementations present the same three functions, so the call sites
 //! in [`crate::whoop_client`] read identically on either target. That matters
@@ -73,6 +73,10 @@ pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Outp
 }
 
 // ── Browser ───────────────────────────────────────────────────────────────────
+//
+// The page's executor and timer are the Bluetooth layer's (see
+// `crate::ble`), because they are the selected `webbluetooth-wasm` version's
+// own: the copy whose event loop the BLE calls are settled on.
 
 /// Run `task` on the page's event loop.
 ///
@@ -80,39 +84,31 @@ pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Outp
 /// Bluetooth objects these tasks hold are not `Send` to begin with.
 #[cfg(target_arch = "wasm32")]
 pub fn spawn(task: impl Future<Output = ()> + 'static) {
-    webbluetooth_wasm::exec::spawn(task);
+    crate::ble::spawn_local(task);
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn sleep(duration: Duration) {
-    use webbluetooth_wasm::codec::Writer;
-    use webbluetooth_wasm::host::{call, Op};
-
-    // The shim reads one `u32` of milliseconds, then settles the call from a
-    // `setTimeout`. Saturating rather than truncating: a wrapped delay is a
-    // sleep that returns immediately, and as the gap between two startup
-    // commands that is a write storm against the strap.
-    let ms = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
-    let mut message = Writer::new();
-    message.u32(ms);
-
-    // An error here means the page never called back. There is no recovery finer
-    // than carrying on: the caller asked to wait, not to hear about the host.
-    let _ = call(Op::SetTimeout, &message.finish()).await;
+    crate::ble::sleep(duration).await;
 }
 
 #[cfg(target_arch = "wasm32")]
 pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
-    use webbluetooth::future::{select, Either};
+    use std::task::Poll;
 
-    // `select` drops the loser, which for the timer side means `Pending`'s
-    // `Drop` deregisters the token. A `setTimeout` that has already been
+    // Whichever finishes first; the other is dropped on return, which for the
+    // timer means its pending call is deregistered. A `setTimeout` already
     // scheduled still fires, and settles a token nobody is waiting on.
-    let future = std::pin::pin!(future);
-    let deadline = std::pin::pin!(sleep(duration));
-
-    match select(future, deadline).await {
-        Either::Left((value, _)) => Ok(value),
-        Either::Right(((), _)) => Err(Elapsed),
-    }
+    let mut future = std::pin::pin!(future);
+    let mut deadline = std::pin::pin!(sleep(duration));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        match deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }

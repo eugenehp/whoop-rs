@@ -118,7 +118,7 @@ mod web {
     #[no_mangle]
     pub extern "C" fn whoop_connect() {
         install_logger();
-        webbluetooth_wasm::exec::spawn(async {
+        poop::webbluetooth_wasm::exec::spawn(async {
             // Bracketing the whole task, so the buttons come back whether this
             // ended in a disconnection or an error.
             unsafe { whoop_active(1) };
@@ -139,7 +139,7 @@ mod web {
     #[no_mangle]
     pub extern "C" fn whoop_offload() {
         install_logger();
-        webbluetooth_wasm::exec::spawn(async {
+        poop::webbluetooth_wasm::exec::spawn(async {
             unsafe { whoop_active(1) };
             if let Err(error) = offload().await {
                 status(&format!("{error:#}"));

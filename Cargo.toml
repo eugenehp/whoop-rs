@@ -1,6 +1,6 @@
 [package]
 name          = "poop"
-version       = "0.0.2"
+version       = "0.0.3"
 edition       = "2021"
 # webbluetooth requires it, so this crate does too — declared rather than
 # discovered halfway through a build.
@@ -91,8 +91,20 @@ crate-type = ["cdylib"]
 #   [dependencies]
 #   poop = { version = "...", default-features = false }
 
+# wb-006 (default) — the webbluetooth version the BLE layer is built against
+# (`webbluetooth` and `webbluetooth-wasm` 0.0.6). One `wb-*` feature per supported version; each selects
+# its own file under `src/ble/`. Exactly one is needed — with none, the build
+# stops and says so — and with more than one, the newest wins, since features
+# have to add up rather than conflict. To support a new version: add `wb-007`
+# and its renamed dependencies, and `src/ble/wb007.rs` behind it.
+#
+# Library consumers keep the BLE version when opting out of defaults:
+#
+#   poop = { version = "...", default-features = false, features = ["wb-006"] }
+
 [features]
-default = ["tui"]
+default = ["tui", "wb-006"]
+wb-006  = ["dep:webbluetooth", "dep:webbluetooth-wasm"]
 tui     = ["dep:ratatui", "dep:crossterm"]
 
 # ── Core library dependencies ─────────────────────────────────────────────────
@@ -106,7 +118,10 @@ tui     = ["dep:ratatui", "dep:crossterm"]
 # consumer pinned to a different 0.0.x than this crate resolves to *two* copies
 # of the crate — and `Bluetooth::shared()` memoises into a `OnceLock`, so two
 # copies means two BLE sessions and straps that will not connect.
-webbluetooth = { version = "0.0.4", features = ["uuid"] }
+# Optional only so that a `wb-*` feature can choose it; see [features]. A
+# later version is added alongside under its own name, e.g.
+#   webbluetooth_007 = { package = "webbluetooth", version = "0.0.7", features = ["uuid"], optional = true }
+webbluetooth = { version = "0.0.6", features = ["uuid"], optional = true }
 # Only `sync`, because it is the one piece that is portable: `mpsc` is the event
 # channel handed to callers and `oneshot` carries a command reply back to the
 # request that is awaiting it, and neither needs a runtime underneath it. The
@@ -157,9 +172,9 @@ crossterm = { version = "0.29", optional = true }
 # `SET_TIMEOUT` operation, which is `setTimeout` reached over the same
 # request/settle path as every BLE call.
 #
-# Held at the same 0.0.4 `webbluetooth` itself depends on, for a sharper version
+# Held at the same 0.0.6 `webbluetooth` itself depends on, for a sharper version
 # of the reason given further up: `exec` and `host` keep their task table and
 # their pending-request map in module-level state, so a second copy of this crate
 # would mean a second set of both — tasks spawned onto an executor that nothing
 # drives, and timers settled against tokens nobody is holding.
-webbluetooth-wasm = "0.0.4"
+webbluetooth-wasm = { version = "0.0.6", optional = true }
